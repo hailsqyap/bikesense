@@ -89,6 +89,18 @@
       <div id="qc"></div>
     </section>
 
+    <section class="card" id="safetyCard">
+      <h2>Route safety (trained baselines)</h2>
+      <p class="muted" id="safetyIntro"></p>
+      <div class="tablewrap" style="max-height:none"><table id="safetyTable"></table></div>
+      <details style="margin-top:10px"><summary>How the score is calculated</summary><div id="safetyHow" class="muted"></div></details>
+    </section>
+    <section class="card"><h2>What made the noise? (noise-source separation)</h2>
+      <p class="muted">Each dot is one second of sound. Across: share of energy below 250 Hz (wind and road rumble sit on the right). Up: how much the level jumps within that second (L10 − L90). Irregular, not-wind sound above the dashed line counts as activity (people, bikes, cars). Smooth sound below it is steady (fountain, rain, hum). A regular beat with tonal sound is music.</p>
+      <div class="flex" style="margin-bottom:6px"><label class="muted">Session <select id="srcSess"></select></label></div>
+      <div id="pSrc" class="plot" style="height:380px"></div>
+      <div id="srcTable" class="tablewrap" style="max-height:none;margin-top:8px"></div>
+    </section>
     <section class="card"><h2>Sound level</h2><div id="pLevel" class="plot"></div>
       <div class="legend" id="classLegend"></div></section>
     <section class="card"><h2>Sound features (crowd vs. music vs. wind)</h2>
@@ -109,7 +121,12 @@
       <div class="flex" style="margin-bottom:8px">
         <label class="muted">Colour by
           <select id="mapMetric">
-            <option value="busy">Busyness score (segment)</option>
+            <option value="safety_score">Safety score (trained baselines)</option>
+            <option value="safety_X">· Stopping &amp; starting (accel X)</option>
+            <option value="safety_Y">· Turning &amp; weaving (accel Y)</option>
+            <option value="safety_Z">· Vertical jolts (accel Z)</option>
+            <option value="safety_S">· Activity noise (microphone)</option>
+            <option value="busy">Busyness score (older weighted mix)</option>
             <option value="db">Sound level dB(A)</option>
             <option value="voices">% voices-like (segment)</option>
             <option value="speed">Speed</option>
@@ -267,8 +284,19 @@ async function loadFiles(files){
   }
   afterLoad();
 }
+const hasGps = s => !!(s && s.gps && s.gps.n > 3 && s.gps.cols.lat && s.gps.cols.lat.filter(isNum).length > 3);
+// a recording whose motion stream mostly never arrived (screen locked, permission lost) is left out by default
+function brokenReason(s){
+  const t = s.motion?.cols.t_epoch_ms, dur = parseFloat(s.meta?.duration_s);
+  if (!t || t.length < 50) return 'almost no motion data';
+  const span = (t[t.length-1] - t[0]) / 1000;
+  if (isNum(dur) && span < 0.5 * dur) return `motion data covers only ${span.toFixed(0)} s of a ${dur.toFixed(0)} s recording`;
+  if (t.length / Math.max(1, span) < 5) return `motion rate only ${(t.length / Math.max(1, span)).toFixed(1)} Hz`;
+  return '';
+}
 function afterLoad(){
   if (!ST.sessions.size){ alert('No BikeSense files found. Expected names like <session>_motion.csv.'); return; }
+  ST.sessions.forEach(s => { if (s.brokenChecked) return; s.brokenChecked = true; s.broken = brokenReason(s); if (s.broken) s.include = false; });
   $('sessBox').classList.remove('hidden'); $('setCard').classList.remove('hidden'); $('results').classList.remove('hidden');
   renderSessTable(); runAll();
 }
@@ -289,7 +317,8 @@ function renderSessTable(){
       <td>${s.motion?.n||0} / ${s.audio?.n||0} / ${s.gps?.n||0} / ${s.events?.n||0}</td>
       <td><input class="off" type="number" step="0.05" value="${s.offsetS}"></td>
       <td><input class="flip" type="checkbox" ${s.flipFwd?'checked':''} title="Reverse this phone's forward direction (overrides the automatic choice)"></td><td class="muted"></td>`;
-    tr.querySelector('b').textContent = s.sid; tr.cells[6].textContent = m.notes || '';
+    tr.querySelector('b').textContent = s.sid;
+    tr.cells[6].textContent = (s.broken ? `⚠ Left out: ${s.broken}. ` : '') + (!hasGps(s) ? 'No GPS of its own. ' : '') + (m.notes || '');
     tr.querySelector('input[type=checkbox]').onchange = e => { s.include = e.target.checked; runAll(); };
     tr.querySelector('.flip').onchange = e => { s.flipFwd = e.target.checked; runAll(); };
     tr.querySelector('.off').onchange = e => { s.offsetS = parseFloat(e.target.value) || 0; runAll(); };
@@ -365,11 +394,15 @@ function processSession(s){
 
   /* ---- GPS ---- */
   let gps = null;
-  if (s.gps && s.gps.n > 3){
-    const c = s.gps.cols, idx = [];
-    for (let i=0;i<s.gps.n;i++) if (isNum(c.lat[i]) && isNum(c.lon[i]) && (!isNum(c.accuracy_m[i]) || c.accuracy_m[i] <= P.gpsMaxAcc)) idx.push(i);
+  // a phone recorded without GPS borrows the track of the other phone on the same ride (with that phone's clock offset)
+  const ownGps = hasGps(s);
+  const gSrc = ownGps ? s : (s.gpsBorrow && hasGps(s.gpsBorrow) ? s.gpsBorrow : null);
+  if (gSrc && !ownGps){ R.checks.gpsBorrowed = gSrc.sid; R.warn.push(`This phone recorded no GPS, so the track from the other phone on this ride (${gSrc.sid}) was used.`); }
+  if (gSrc){
+    const c = gSrc.gps.cols, idx = [], gOff = (gSrc.offsetS || 0) * 1000;
+    for (let i=0;i<gSrc.gps.n;i++) if (isNum(c.lat[i]) && isNum(c.lon[i]) && (!isNum(c.accuracy_m[i]) || c.accuracy_m[i] <= P.gpsMaxAcc)) idx.push(i);
     if (idx.length > 3){
-      const t = idx.map(i => c.t_epoch_ms[i] + off), lat = idx.map(i => c.lat[i]), lon = idx.map(i => c.lon[i]);
+      const t = idx.map(i => c.t_epoch_ms[i] + gOff), lat = idx.map(i => c.lat[i]), lon = idx.map(i => c.lon[i]);
       const dist = [0]; for (let k=1;k<t.length;k++) dist.push(dist[k-1] + haversine(lat[k-1],lon[k-1],lat[k],lon[k]));
       const spd = idx.map((i,k) => {
         if (isNum(c.speed_mps[i]) && c.speed_mps[i] >= 0) return c.speed_mps[i];
@@ -377,7 +410,7 @@ function processSession(s){
         // position-derived speed: skip near-duplicate fixes and physically impossible bike speeds (> 20 m/s)
         const v = dt >= 0.5 ? (dist[k]-dist[k-1])/dt : NaN; return v <= 20 ? v : NaN; });
       gps = { t, lat, lon, dist, spd: movAvg(spd, 3) };
-      R.checks.gpsFixes = t.length; R.checks.gpsRejected = s.gps.n - t.length;
+      R.checks.gpsFixes = t.length; R.checks.gpsRejected = gSrc.gps.n - t.length;
       R.checks.gpsMedianAcc = pctl(idx.map(i => c.accuracy_m[i]), 0.5);
     } else R.warn.push('GPS present but too few accurate fixes.');
   }
@@ -551,17 +584,124 @@ function processSession(s){
       const m = meanOf(lat.slice(a,b+1)); R.events.push({ t: tg[Math.round((a+b)/2)], type: m > 0 ? 'turn_right' : 'turn_left', dur: (b-a+1)/per, value: m, detail: 'from sideways accel' }); });
   }
 
-  R.series = { tg, fwd, lat, yaw, t1, fwd1, lat1: lat1s, yaw1: yaw1s, vertRms, spd1, gAcc1, hRate1, lat1g: lat1, lon1, dist1, flagG, flagV, hasGyro, gps };
+  // jerk = rate of change of (smoothed) acceleration, m/s³: how abrupt a start, stop or swerve is
+  const jerk = fwd.map((v, i) => i > 0 && isNum(v) && isNum(fwd[i-1]) ? (v - fwd[i-1]) * per : NaN);
+  const latJerk = lat.map((v, i) => i > 0 && isNum(v) && isNum(lat[i-1]) ? (v - lat[i-1]) * per : NaN);
+  R.series = { tg, fwd, lat, yaw, jerk, latJerk, t1, fwd1, lat1: lat1s, yaw1: yaw1s, vertRms, spd1, gAcc1, hRate1, lat1g: lat1, lon1, dist1, flagG, flagV, hasGyro, gps };
   attachAudio(s, R, off);
   attachMarkers(s, R, off);
   R.events.sort((a,b) => a.t - b.t);
   buildSummary(R);
+  safetyModel(R);
   return R;
+}
+
+/* ======================= trained route-safety baselines ======================= */
+// Trained on 8 labelled trials (Wilbur → CoDa, routes 1 & 2): 4 quiet (Fri 13 Nov 2026, ~8:30–9:45 pm, light rain)
+// and 4 busy (Fri 20 Nov 2026, ~12:35–1:20 pm). ref = [median of quiet-trial segments, median of busy-trial segments].
+// Each measure is scaled 0 at the quiet median → 1 at the busy median (clamped). Category = mean of its measures;
+// segment score = mean of the 4 categories; ride score = mean of its segment scores. Leave-one-trial-out: 14/15 phones correct.
+// A measure is only used where busy > quiet in training AND that matches the physical expectation, so handlebar loudness
+// and handlebar level spread are left out (quiet Route 2 handlebar audio was dominated by wind/rain rumble).
+const SAFETY_MODEL = {
+  version: 'v1 (trained 29 Nov 2026 on 8 trials, 15 recordings)',
+  segM: 100, segS: 25, moving: 1.5, bands: [0.4, 0.6],
+  spread: { handlebar: 8, frame: 10 }, lowGate: { handlebar: 0.75, frame: null }, quietDb: -65,
+  cats: {
+    X: { name: 'Stopping & starting', sensor: 'accelerometer X (forward) + GPS speed', feats: ['jerk_med', 'fwd_sd', 'speed_cv'] },
+    Y: { name: 'Turning & weaving', sensor: 'accelerometer Y (sideways) + gyroscope', feats: ['lat_p90', 'yaw_sd'] },
+    Z: { name: 'Vertical jolts', sensor: 'accelerometer Z (up/down)', feats: ['vert_med'] },
+    S: { name: 'Activity noise', sensor: 'microphone', feats: ['loud_p90', 'spread_med', 'activity'] }
+  },
+  ref: {
+    handlebar: { jerk_med: [5.719, 6.772], fwd_sd: [0.207, 0.314], speed_cv: [0.042, 0.076], lat_p90: [1.162, 1.507], yaw_sd: [4.132, 5.181], vert_med: [0.852, 1.056], activity: [0.062, 0.368] },
+    frame: { jerk_med: [3.663, 4.179], fwd_sd: [0.145, 0.192], speed_cv: [0.042, 0.077], lat_p90: [1.15, 1.28], yaw_sd: [2.874, 3.975], vert_med: [0.729, 0.924], loud_p90: [-49.75, -41.78], spread_med: [7.18, 10.15], activity: [0.087, 0.545] }
+  }
+};
+const FEAT_INFO = {
+  jerk_med: ['Median forward jerk', 'm/s³', 'how abruptly speed changes (per-second peak of d(accel)/dt, median over moving seconds)'],
+  fwd_sd: ['Forward-acceleration spread', 'm/s²', 'standard deviation of forward acceleration while moving'],
+  speed_cv: ['Speed variation', '× mean', 'GPS speed standard deviation ÷ mean speed while moving (stop-and-go)'],
+  lat_p90: ['Sideways acceleration (90th pct)', 'm/s²', 'strong sideways pushes from turns and swerves'],
+  yaw_sd: ['Steering wobble', '°/s', 'median per-second RMS of gyroscope turn rate: weaving and corrections'],
+  vert_med: ['Vertical vibration', 'm/s² RMS', 'median up/down vibration while moving'],
+  loud_p90: ['Loud-moment level', 'dBFS', '90th percentile of per-second A-weighted level (raw, uncalibrated)'],
+  spread_med: ['Within-second fluctuation', 'dB', 'median L10 − L90 inside each second: irregular vs smooth sound'],
+  activity: ['Activity-noise share', '% of s', 'share of seconds whose sound is irregular and not wind (people, bikes, cars)']
+};
+const modelPos = R => (R.meta.position === 'frame') ? 'frame' : 'handlebar';
+// what produced each second's sound (rule, per phone position)
+function noiseSource(x, pos){
+  if (!isNum(x.laeq_dbfs)) return '';
+  if (x.laeq_dbfs < SAFETY_MODEL.quietDb) return 'quiet';
+  if (x.rhythm > 0.35 && x.flatness < 0.3) return 'music';
+  const spread = x.l10_dbfs - x.l90_dbfs, gate = SAFETY_MODEL.lowGate[pos];
+  const irregular = isNum(spread) && spread >= SAFETY_MODEL.spread[pos];
+  if (irregular && (gate == null || x.low_ratio < gate)) return 'activity';
+  if (gate != null && x.low_ratio >= gate) return 'wind';
+  if (gate == null && x.low_ratio >= 0.75) return 'rumble';
+  return 'steady';
+}
+const SRC_INFO = {
+  activity: ['#c2410c', 'Activity (people, bikes, cars)', 'irregular: level jumps ≥ the fluctuation threshold within the second, and not wind-dominated'],
+  steady: ['#0e7490', 'Steady (fountain, rain, hum)', 'smooth: small fluctuation, energy spread across mid/high frequencies'],
+  wind: ['#94a3b8', 'Wind', 'handlebar only: ≥ 75 % of energy below 250 Hz'],
+  rumble: ['#64748b', 'Road / wind rumble', 'frame only: low-frequency dominated and smooth'],
+  music: ['#be185d', 'Music', 'regular beat (rhythm > 0.35) and tonal (flatness < 0.3)'],
+  quiet: ['#16a34a', 'Quiet', 'below −65 dBFS']
+};
+function safetyModel(R){
+  const M = SAFETY_MODEL, pos = modelPos(R), ref = M.ref[pos], rows = R.summary || [];
+  rows.forEach(x => { x.noise_source = noiseSource(x, pos); });
+  if (!rows.length){ R.safety = null; return; }
+  const byDist = rows.some(x => isNum(x.dist_m));
+  const groups = new Map();
+  rows.forEach((x, i) => { const g = byDist ? (isNum(x.dist_m) ? Math.floor(x.dist_m / M.segM) : null) : Math.floor(x.t_rel_s / M.segS);
+    if (g == null) return; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(i); });
+  const sdv = a => { const v = a.filter(isNum); if (v.length < 3) return NaN; const m = v.reduce((s,y)=>s+y,0)/v.length; return Math.sqrt(v.reduce((s,y)=>s+(y-m)**2,0)/v.length); };
+  const segs = [];
+  [...groups.entries()].sort((a,b) => a[0]-b[0]).forEach(([g, idx]) => {
+    if (idx.length < 8) return;
+    const xs = idx.map(i => rows[i]), mv = xs.filter(x => x.speed_mps > M.moving);
+    const spd = mv.map(x => x.speed_mps), ms = meanOf(spd);
+    const src = xs.map(x => x.noise_source).filter(Boolean);
+    const f = {
+      jerk_med: pctl(mv.map(x => x.fwd_jerk_max), 0.5), fwd_sd: sdv(mv.map(x => x.fwd_mean)), speed_cv: spd.length > 2 ? sdv(spd) / ms : NaN,
+      lat_p90: pctl(mv.map(x => x.lat_absmax), 0.9), yaw_sd: pctl(mv.map(x => x.yaw_std), 0.5), vert_med: pctl(mv.map(x => x.vert_rms), 0.5),
+      loud_p90: pctl(xs.map(x => x.laeq_dbfs), 0.9), spread_med: pctl(xs.map(x => x.l10_dbfs - x.l90_dbfs), 0.5),
+      activity: src.length ? src.filter(v => v === 'activity').length / src.length : NaN
+    };
+    const scaled = {}, cat = {};
+    Object.entries(M.cats).forEach(([c, def]) => {
+      const v = def.feats.filter(k => ref[k] && isNum(f[k])).map(k => { const [lo, hi] = ref[k]; return scaled[k] = clamp01((f[k] - lo) / (hi - lo)); });
+      cat[c] = v.length ? v.reduce((a,b)=>a+b,0) / v.length : NaN;
+    });
+    const cv = Object.values(cat).filter(isNum);
+    const score = cv.length ? cv.reduce((a,b)=>a+b,0) / cv.length : NaN;
+    segs.push({ seg: g, label: byDist ? `${g*M.segM}–${(g+1)*M.segM} m` : `${g*M.segS}–${(g+1)*M.segS} s`, t0: xs[0].t_epoch_ms, n: xs.length,
+      lat: xs[Math.floor(xs.length/2)].lat, lon: xs[Math.floor(xs.length/2)].lon, feats: f, scaled, cat, score });
+    idx.forEach(i => { rows[i].safety_score = score; rows[i].safety_X = cat.X; rows[i].safety_Y = cat.Y; rows[i].safety_Z = cat.Z; rows[i].safety_S = cat.S; });
+  });
+  const tripCat = {}; Object.keys(M.cats).forEach(c => tripCat[c] = meanOf(segs.map(s => s.cat[c])));
+  const score = meanOf(segs.map(s => s.score));
+  const srcCount = {}; rows.forEach(x => { if (x.noise_source) srcCount[x.noise_source] = (srcCount[x.noise_source]||0) + 1; });
+  R.safety = { pos, byDist, segs, cat: tripCat, score, verdict: safetyVerdict(score), srcCount,
+    excluded: Object.keys(FEAT_INFO).filter(k => !ref[k]) };
+}
+function safetyVerdict(v){ const [a, b] = SAFETY_MODEL.bands;
+  return !isNum(v) ? 'no data' : v < a ? 'quiet / safer' : v < b ? 'mixed' : 'busy / less safe'; }
+function safetyColor(v){ // green → amber → red on the 0–1 scale, with the band edges at 0.4 and 0.6
+  if (!isNum(v)) return '#9ca3af';
+  const stops = [[0, [22,163,74]], [0.4, [132,204,22]], [0.5, [234,179,8]], [0.6, [249,115,22]], [1, [220,38,38]]];
+  v = clamp01(v);
+  for (let i=1;i<stops.length;i++) if (v <= stops[i][0]){ const [a, ca] = stops[i-1], [b, cb] = stops[i], f = (v-a)/(b-a);
+    return `rgb(${ca.map((c,j) => Math.round(c + f*(cb[j]-c))).join(',')})`; }
+  return 'rgb(220,38,38)';
 }
 
 function finishAudioOnly(s, R, gps, off){
   R.series = { tg: [], fwd: [], lat: [], yaw: [], t1: [], fwd1: [], lat1: [], yaw1: [], vertRms: [], spd1: [], gAcc1: [], hRate1: [], lat1g: [], lon1: [], dist1: [], flagG: [], flagV: [], gps };
-  attachAudio(s, R, off); attachMarkers(s, R, off); buildSummary(R); return R;
+  attachAudio(s, R, off); attachMarkers(s, R, off); buildSummary(R); safetyModel(R); return R;
 }
 
 function attachAudio(s, R, off){
@@ -572,7 +712,8 @@ function attachAudio(s, R, off){
     const row = { t: c.t_epoch_ms[i] + off, laeq: c.laeq_cal_db[i], l90: c.l90_a_dbfs[i] + (c.laeq_cal_db[i] - c.laeq_dbfs[i]),
       low: c.low_ratio[i], sp: c.speech_ratio[i], hi: c.high_ratio[i], flat: c.flatness[i], mod: c.speech_mod_2_8hz[i],
       rhythm: c.rhythm[i], cent: c.centroid_hz[i], phoneClass: c.sound_class ? c.sound_class[i] : '' };
-    row.laeqRaw = c.laeq_dbfs[i];
+    row.laeqRaw = c.laeq_dbfs[i]; row.l10Raw = c.l10_a_dbfs[i]; row.l90Raw = c.l90_a_dbfs[i]; row.lmaxRaw = c.lmax_a_dbfs[i];
+    row.depth = c.speech_mod_depth ? c.speech_mod_depth[i] : NaN;
     row.cls = classify({ ...row, laeq: row.laeqRaw });
     rows.push(row);
   }
@@ -622,10 +763,15 @@ function buildSummary(R){
     const b = tg.length ? Math.floor((t - tg[0])/50) : -1;
     const sl = (arr) => b >= 0 ? arr.slice(Math.max(0,b), Math.max(0,b+per)) : [];
     const fw = sl(fwd20), la = sl(S.lat), yw = sl(S.yaw);
+    const jk = sl(S.jerk || []), ljk = sl(S.latJerk || []);
     return {
       t_epoch_ms: t, time_iso: new Date(t).toISOString(), t_rel_s: (t - t1[0])/1000,
       lat: S.lat1g[k], lon: S.lon1[k], speed_mps: S.spd1[k], dist_m: S.dist1[k],
-      laeq_db: a ? a.laeq : NaN, sound_class: a ? a.cls : '', speech_ratio: a ? a.sp : NaN, speech_mod: a ? a.mod : NaN,
+      laeq_db: a ? a.laeq : NaN, laeq_dbfs: a ? a.laeqRaw : NaN, l10_dbfs: a ? a.l10Raw : NaN, l90_dbfs: a ? a.l90Raw : NaN,
+      sound_class: a ? a.cls : '', high_ratio: a ? a.hi : NaN, mod_depth: a ? a.depth : NaN,
+      fwd_jerk_max: jk.length ? Math.max(...jk.filter(isNum).map(Math.abs)) : NaN,
+      lat_jerk_max: ljk.length ? Math.max(...ljk.filter(isNum).map(Math.abs)) : NaN,
+      yaw_std: yw.length ? Math.sqrt(meanOf(yw.map(v => v*v))) : NaN, speech_ratio: a ? a.sp : NaN, speech_mod: a ? a.mod : NaN,
       rhythm: a ? a.rhythm : NaN, low_ratio: a ? a.low : NaN, flatness: a ? a.flat : NaN,
       fwd_mean: meanOf(fw), fwd_min: fw.length ? Math.min(...fw.filter(isNum)) : NaN,
       lat_absmax: la.length ? Math.max(...la.filter(isNum).map(Math.abs)) : NaN,
@@ -833,10 +979,64 @@ function render(results){
   if (rng) tv.push({ x: [new Date(rng[0]), new Date(rng[rng.length-1])], y: [P.vibThr, P.vibThr], name: 'stop threshold', mode: 'lines', line: { color: '#c0262d', dash: 'dash', width: 1 } });
   Plotly.react('pVib', tv, { ...plotBase('m/s² RMS (1 s)'), shapes: ms.shapes }, CFG);
 
+  renderSafety(results);
+  renderNoiseSources(results);
   renderMap(results);
   renderTables(results);
 }
 const shortName = R => `${R.meta.position || ''}${R.meta.phone_id ? '-' + R.meta.phone_id : ''}` || R.sid.slice(0, 18);
+
+/* ---- route safety ---- */
+const pct = v => isNum(v) ? (v*100).toFixed(0) : '–';
+function renderSafety(results){
+  const M = SAFETY_MODEL, [a, b] = M.bands;
+  $('safetyIntro').innerHTML = `Each 100 m of a ride is compared with what the training rides looked like: <b>0 = like the quiet rides</b>, <b>1 = like the busy rides</b>. Below ${a} is quiet / safer, ${a}–${b} mixed, ${b} and above busy / less safe. Model ${esc(M.version)}. Use the same phones in the same positions, or the baselines don't apply.`;
+  const chip = v => `<span style="display:inline-block;min-width:44px;text-align:center;padding:2px 6px;border-radius:6px;font-weight:700;color:#fff;background:${safetyColor(v)}">${isNum(v) ? v.toFixed(2) : '–'}</span>`;
+  const rowsHtml = results.filter(R => R.safety).map(R => { const S = R.safety, n = S.segs.length;
+    const cnt = [0,0,0]; S.segs.forEach(s => { if (isNum(s.score)) cnt[s.score < a ? 0 : s.score < b ? 1 : 2]++; });
+    return `<tr><td><b>${esc(shortName(R))}</b><br><span class="muted">${esc(R.sid)}</span></td><td>${chip(S.score)}<br><b>${S.verdict}</b></td>
+      ${['X','Y','Z','S'].map(c => `<td>${chip(S.cat[c])}</td>`).join('')}
+      <td>${n} segments: <span style="color:${safetyColor(0.2)}">●</span> ${cnt[0]} <span style="color:${safetyColor(0.5)}">●</span> ${cnt[1]} <span style="color:${safetyColor(0.8)}">●</span> ${cnt[2]}</td></tr>`; });
+  // ride-level: average the two phones of the same ride
+  const pairRows = (ST.pairs || []).map(p => { const A = ST.results.get(p.a.sid)?.safety, B = ST.results.get(p.b.sid)?.safety; if (!A || !B) return '';
+    const v = (A.score + B.score)/2; return `<tr style="background:rgba(127,127,127,.08)"><td><b>Ride: both phones</b><br><span class="muted">${esc(p.a.sid)} + partner</span></td><td>${chip(v)}<br><b>${safetyVerdict(v)}</b></td>
+      ${['X','Y','Z','S'].map(c => `<td>${chip(meanOf([A.cat[c], B.cat[c]]))}</td>`).join('')}<td class="muted">mean of the two phones</td></tr>`; });
+  $('safetyTable').innerHTML = `<tr><th>Recording</th><th>Ride score</th>${['X','Y','Z','S'].map(c => `<th>${M.cats[c].name}<br><span class="muted" style="font-weight:400">${M.cats[c].sensor}</span></th>`).join('')}<th>Segments (quiet / mixed / busy)</th></tr>` + rowsHtml.join('') + pairRows.join('');
+  const refRow = (k) => { const h = M.ref.handlebar[k], f = M.ref.frame[k], u = FEAT_INFO[k];
+    const fmt = (x) => x ? `${r(x[0],3)} → ${r(x[1],3)}` : '<i>not used</i>';
+    return `<tr><td><b>${u[0]}</b> (${u[1]})<br>${u[2]}</td><td>${fmt(h)}</td><td>${fmt(f)}</td></tr>`; };
+  $('safetyHow').innerHTML = `<ol>
+    <li>The ride is cut into ${M.segM} m pieces (or ${M.segS} s pieces if there is no GPS). "Moving" seconds are those above ${M.moving} m/s.</li>
+    <li>Each measure below is turned into a number from 0 to 1: <b>0 at the median of the quiet training rides, 1 at the median of the busy training rides</b>, clamped. For example, a frame-phone segment with median forward jerk 3.92 m/s³ scores 0.5 on that measure.</li>
+    <li>Each category is the average of its measures. The segment score is the average of the four categories, and the ride score is the average of its segments.</li>
+    <li>A measure is used only if it was higher on the busy training rides, as expected. Handlebar loudness and fluctuation are left out, because on quiet Route 2 the handlebar mic recorded loud wind and rain rumble.</li></ol>
+    <table><tr><th>Measure</th><th>Handlebar: quiet → busy</th><th>Frame: quiet → busy</th></tr>
+    ${Object.values(M.cats).map(c => `<tr><td colspan="3" style="font-weight:700;padding-top:10px">${c.name} · ${c.sensor}</td></tr>` + c.feats.map(refRow).join('')).join('')}</table>`;
+}
+
+function renderNoiseSources(results){
+  const sel = $('srcSess'), withA = results.filter(R => R.audio && R.safety);
+  const prev = sel.value;
+  sel.innerHTML = withA.map(R => `<option value="${esc(R.sid)}">${esc(shortName(R))} · ${esc(R.sid)}</option>`).join('');
+  if (withA.some(R => R.sid === prev)) sel.value = prev;
+  const R = withA.find(x => x.sid === sel.value) || withA[0];
+  if (!R){ Plotly.purge('pSrc'); $('srcTable').innerHTML = ''; return; }
+  const pos = R.safety.pos, rows = R.summary.filter(x => x.noise_source);
+  const traces = Object.entries(SRC_INFO).map(([k, [col, name]]) => { const xs = rows.filter(x => x.noise_source === k);
+    return { x: xs.map(x => x.low_ratio), y: xs.map(x => x.l10_dbfs - x.l90_dbfs), name: `${name} (${xs.length} s)`, type: 'scattergl', mode: 'markers',
+      marker: { color: col, size: 6, opacity: 0.75 }, text: xs.map(x => `${fmtT(x.t_epoch_ms)} · ${r(x.laeq_dbfs,1)} dBFS · ${r(x.speed_mps*3.6,1)} km/h`), hovertemplate: '%{text}<br>low-freq %{x:.2f}, fluctuation %{y:.1f} dB<extra></extra>' }; });
+  const thr = SAFETY_MODEL.spread[pos], gate = SAFETY_MODEL.lowGate[pos];
+  const shapes = [{ type: 'line', x0: 0, x1: gate ?? 1, y0: thr, y1: thr, line: { dash: 'dash', color: '#c2410c', width: 1.5 } }];
+  if (gate != null) shapes.push({ type: 'line', x0: gate, x1: gate, y0: 0, y1: 1, yref: 'paper', line: { dash: 'dash', color: '#64748b', width: 1.5 } });
+  const base = plotBase('within-second fluctuation L10 − L90 (dB)');
+  Plotly.react('pSrc', traces, { ...base, hovermode: 'closest', xaxis: { title: 'share of energy below 250 Hz', range: [0, 1], gridcolor: base.yaxis.gridcolor },
+    shapes, annotations: [{ x: 0.02, y: thr, xanchor: 'left', yanchor: 'bottom', text: `activity threshold ${thr} dB (${pos})`, showarrow: false, font: { color: '#c2410c', size: 11 } }]
+      .concat(gate != null ? [{ x: gate, y: 1, yref: 'paper', xanchor: 'left', text: ' wind ≥ 0.75', showarrow: false, font: { color: '#64748b', size: 11 } }] : []) }, CFG);
+  const tot = rows.length || 1;
+  $('srcTable').innerHTML = `<table><tr><th>Source</th><th>Rule (${pos} phone)</th><th>Share of seconds</th></tr>` +
+    Object.entries(SRC_INFO).map(([k, [col, name, rule]]) => `<tr><td><span class="sw" style="background:${col}"></span> ${name}</td><td>${rule}</td><td>${pct((R.safety.srcCount[k]||0)/tot)} %</td></tr>`).join('') + '</table>';
+}
+$('srcSess').onchange = () => renderNoiseSources([...ST.results.values()]);
 
 /* ---- map ---- */
 function colorRamp(t){ // perceptual-ish blue→yellow→red
@@ -863,14 +1063,16 @@ function renderMap(results){
   const rows = R.summary.filter(x => isNum(x.lat) && isNum(x.lon));
   const metric = $('mapMetric').value;
   const segOf = x => { const g = P.segMode === 'distance' ? Math.floor(x.dist_m / P.segLen) : Math.floor(x.t_rel_s / P.segSec); return R.segments.find(s => s.segment === g); };
-  let val, lo, hi, unit;
-  if (metric === 'db'){ val = x => x.laeq_db; const v = rows.map(val).filter(isNum); lo = pctl(v, 0.05); hi = pctl(v, 0.95); unit = 'dB'; }
+  let val, lo, hi, unit, ramp = colorRamp;
+  const isSafety = metric.startsWith('safety');
+  if (isSafety){ val = x => x[metric]; lo = 0; hi = 1; unit = ''; ramp = safetyColor; }
+  else if (metric === 'db'){ val = x => x.laeq_db; const v = rows.map(val).filter(isNum); lo = pctl(v, 0.05); hi = pctl(v, 0.95); unit = 'dB'; }
   else if (metric === 'speed'){ val = x => x.speed_mps*3.6; lo = 0; hi = 30; unit = 'km/h'; }
   else if (metric === 'voices'){ val = x => segOf(x)?.pct_voices; lo = 0; hi = 100; unit = '% voices'; }
   else { val = x => segOf(x)?.busyness_score; lo = 0; hi = 100; unit = 'busyness'; }
   for (let i=1;i<rows.length;i++){
     const v = val(rows[i]); if (rows[i].t_epoch_ms - rows[i-1].t_epoch_ms > 3000) continue;
-    L.polyline([[rows[i-1].lat, rows[i-1].lon], [rows[i].lat, rows[i].lon]], { color: isNum(v) ? colorRamp((v-lo)/(hi-lo||1)) : '#999', weight: 6, opacity: 0.9 }).addTo(ST.mapLayers);
+    L.polyline([[rows[i-1].lat, rows[i-1].lon], [rows[i].lat, rows[i].lon]], { color: isNum(v) ? ramp((v-lo)/(hi-lo||1)) : '#999', weight: 6, opacity: 0.9 }).addTo(ST.mapLayers);
   }
   const EC = { stop: '#6b7280', hard_brake: '#c0262d', hard_start: '#14804a', turn_left: '#0891b2', turn_right: '#0891b2' };
   const posAt = t => { const k = Math.round((t - R.summary[0].t_epoch_ms)/1000); const x = R.summary[Math.max(0, Math.min(R.summary.length-1, k))]; return x && isNum(x.lat) ? [x.lat, x.lon] : null; };
@@ -881,8 +1083,12 @@ function renderMap(results){
     L.marker(p, { title: m.label }).bindPopup(`<b>marker: ${esc(m.label)}</b><br>${fmtT(m.t)}<br>${esc(m.note||'')}`).addTo(ST.mapLayers); });
   setTimeout(() => { ST.map.invalidateSize();
     if (rows.length) ST.map.fitBounds(L.latLngBounds(rows.map(x => [x.lat, x.lon])), { padding: [20, 20] }); }, 80);
-  $('mapLegend').innerHTML = `<span><i class="sw" style="background:${colorRamp(0)}"></i>${r(lo,0)} ${unit}</span><span><i class="sw" style="background:${colorRamp(.5)}"></i></span>
-    <span><i class="sw" style="background:${colorRamp(1)}"></i>${r(hi,0)} ${unit}</span>` +
+  const [ba, bb] = SAFETY_MODEL.bands;
+  $('mapLegend').innerHTML = (isSafety
+    ? `<span><i class="sw" style="background:${safetyColor(0.15)}"></i>0–${ba} like the quiet training rides (safer)</span><span><i class="sw" style="background:${safetyColor(0.5)}"></i>${ba}–${bb} mixed</span>
+       <span><i class="sw" style="background:${safetyColor(0.85)}"></i>${bb}–1 like the busy training rides (less safe)</span><span class="muted">score per 100 m = mean of ${metric === 'safety_score' ? 'the 4 categories (accel X, accel Y, accel Z, microphone)' : 'this category\'s measures'}, each scaled 0 at the quiet baseline → 1 at the busy baseline</span>`
+    : `<span><i class="sw" style="background:${colorRamp(0)}"></i>${r(lo,0)} ${unit}</span><span><i class="sw" style="background:${colorRamp(.5)}"></i></span>
+    <span><i class="sw" style="background:${colorRamp(1)}"></i>${r(hi,0)} ${unit}</span>`) +
     Object.entries({ stop:'stop', hard_brake:'hard brake', hard_start:'hard start', turn_left:'turn' }).map(([k,n]) => `<span><i class="sw" style="background:${EC[k]};border-radius:50%"></i>${n}</span>`).join('') + '<span>📍 your markers</span>';
 }
 $('mapMetric').onchange = () => renderMap([...ST.results.values()]);
@@ -917,8 +1123,11 @@ function runAll(){ clearTimeout(runTimer); runTimer = setTimeout(() => {
   const allL = list.flatMap(s => s.audio ? s.audio.cols.laeq_cal_db : []).filter(isNum);
   ST.noiseRange = P.noiseAuto === 'auto' && allL.length > 20 ? [pctl(allL, 0.05), pctl(allL, 0.95)] : [P.noiseLo, P.noiseHi];
   const run = s => { try { ST.results.set(s.sid, processSession(s)); } catch (e){ console.error(e); alert(`Could not process ${s.sid}: ${e.message}`); } };
+  ST.pairs = findPairs(list);       // pairs first, so a phone without GPS can borrow its partner's track
+  list.forEach(s => s.gpsBorrow = null);
+  ST.pairs.forEach(p => { if (!hasGps(p.a) && hasGps(p.b)) p.a.gpsBorrow = p.b; if (!hasGps(p.b) && hasGps(p.a)) p.b.gpsBorrow = p.a; });
   list.forEach(s => { s.autoFlip = false; run(s); });
-  ST.pairs = findPairs(list);
+  ST.pairs.forEach(p => Object.assign(p, comparePair(p.a, p.b)));
   if (P.partnerSign === 'yes'){
     ST.pairs.forEach(p => {
       if (!(p.fwdR < -0.4)) return;
@@ -968,10 +1177,13 @@ function exportFiles(){
     files.push([`${R.sid}_summary_1hz.csv`, toCsv(R.summary)]);
     files.push([`${R.sid}_events_detected.csv`, toCsv(evRows(R))]);
     files.push([`${R.sid}_segments.csv`, toCsv(R.segments)]);
+    if (R.safety) files.push([`${R.sid}_safety_segments.csv`, toCsv(R.safety.segs.map(s => ({ segment: s.label, start_iso: new Date(s.t0).toISOString(), lat: s.lat, lon: s.lon, seconds: s.n,
+      safety_score: s.score, verdict: safetyVerdict(s.score), cat_X_stop_start: s.cat.X, cat_Y_turn_weave: s.cat.Y, cat_Z_vertical: s.cat.Z, cat_S_activity_noise: s.cat.S,
+      ...Object.fromEntries(Object.entries(s.feats).map(([k, v]) => [k, v])) })))]);
   });
   files.push(['ground_truth_check.csv', toCsv((ST.gt || []).map(g => ({ ...g, time_iso: new Date(g.t).toISOString() })))]);
   const checks = Object.fromEntries([...ST.results.values()].map(R => [R.sid, { checks: R.checks, warnings: R.warn, clock_offset_s: ST.sessions.get(R.sid).offsetS }]));
-  files.push(['analysis_settings.json', JSON.stringify({ analysis_version: ANALYSIS_VERSION, run_iso: new Date().toISOString(), settings: P, sessions: checks }, null, 2)]);
+  files.push(['analysis_settings.json', JSON.stringify({ analysis_version: ANALYSIS_VERSION, run_iso: new Date().toISOString(), settings: P, safety_model: SAFETY_MODEL, sessions: checks }, null, 2)]);
   return files;
 }
 $('expZip').onclick = async () => { const z = new JSZip(); exportFiles().forEach(([n, t]) => z.file(n, t));
