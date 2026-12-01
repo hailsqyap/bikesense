@@ -596,38 +596,42 @@ function processSession(s){
   return R;
 }
 
-/* ======================= trained route-safety baselines ======================= */
-// Trained on 8 labelled trials (Wilbur → CoDa, routes 1 & 2): 4 quiet (Fri 13 Nov 2026, ~8:30–9:45 pm, light rain)
-// and 4 busy (Fri 20 Nov 2026, ~12:35–1:20 pm). ref = [median of quiet-trial segments, median of busy-trial segments].
-// Each measure is scaled 0 at the quiet median → 1 at the busy median (clamped). Category = mean of its measures;
-// segment score = mean of the 4 categories; ride score = mean of its segment scores. Leave-one-trial-out: 14/15 phones correct.
-// A measure is only used where busy > quiet in training AND that matches the physical expectation, so handlebar loudness
-// and handlebar level spread are left out (quiet Route 2 handlebar audio was dominated by wind/rain rumble).
+/* ======================= trained route-safety baselines (v2, video ground truth) ======================= */
+// v2 was refined against video counts of road users per 100 m segment for 5 trials (3 busy midday, 2 quiet night;
+// 61 segments, 110 segment-recordings). Each measure is scaled 0 at the median of video-QUIET segments (≤ 1 road user)
+// → 1 at the median of video-BUSY segments (≥ 5 road users), clamped. "d_" measures compare a segment with the quiet
+// rides at the SAME place on the same route (route found automatically from GPS), so fixed features such as turns,
+// roundabouts and stop signs stop counting as busyness. Category = mean of its measures; segment score = mean of the
+// 4 categories; ride score = mean of its segments. Leave-one-ride-out vs video: rank correlation 0.62 overall, 0.49
+// within busy rides; busy segments vs quiet segments AUC 0.91.
 const SAFETY_MODEL = {
-  version: 'v1 (trained 29 Nov 2026 on 8 trials, 15 recordings)',
-  segM: 100, segS: 25, moving: 1.5, bands: [0.4, 0.6],
+  version: 'v2 (refined 30 Nov 2026 with video counts from 5 trials)',
+  segM: 100, segS: 25, moving: 1.5, bands: [0.40, 0.50], rideBands: [0.30, 0.36], placeMaxM: 60, routeMaxM: 80,
   spread: { handlebar: 8, frame: 10 }, lowGate: { handlebar: 0.75, frame: null }, quietDb: -65,
   cats: {
-    X: { name: 'Stopping & starting', sensor: 'accelerometer X (forward) + GPS speed', feats: ['jerk_med', 'fwd_sd', 'speed_cv'] },
-    Y: { name: 'Turning & weaving', sensor: 'accelerometer Y (sideways) + gyroscope', feats: ['lat_p90', 'yaw_sd'] },
+    X: { name: 'Stopping & starting', sensor: 'accelerometer X (forward) + GPS speed', feats: ['fwd_sd', 'speed_cv', 'd_speed_drop'] },
+    Y: { name: 'Turning & weaving', sensor: 'gyroscope (steering) + accelerometer Y', feats: ['yaw_sd', 'd_yaw_sd'] },
     Z: { name: 'Vertical jolts', sensor: 'accelerometer Z (up/down)', feats: ['vert_med'] },
-    S: { name: 'Activity noise', sensor: 'microphone', feats: ['loud_p90', 'spread_med', 'activity'] }
+    S: { name: 'Activity noise', sensor: 'microphone', feats: ['activity', 'd_activity', 'spread_med'] }
   },
+  // [video-quiet median, video-busy median]; a measure missing for a position is not used for that phone
   ref: {
-    handlebar: { jerk_med: [5.719, 6.772], fwd_sd: [0.207, 0.314], speed_cv: [0.042, 0.076], lat_p90: [1.162, 1.507], yaw_sd: [4.132, 5.181], vert_med: [0.852, 1.056], activity: [0.062, 0.368] },
-    frame: { jerk_med: [3.663, 4.179], fwd_sd: [0.145, 0.192], speed_cv: [0.042, 0.077], lat_p90: [1.15, 1.28], yaw_sd: [2.874, 3.975], vert_med: [0.729, 0.924], loud_p90: [-49.75, -41.78], spread_med: [7.18, 10.15], activity: [0.087, 0.545] }
-  }
+    handlebar: { fwd_sd: [0.2683, 0.3574], speed_cv: [0.0417, 0.1051], d_speed_drop: [-0.0109, 0.0387], yaw_sd: [4.2354, 5.2134], d_yaw_sd: [0.4377, 1.2264], vert_med: [0.8782, 1.1016], activity: [0.1268, 0.5573], d_activity: [0.0, 0.3478] },
+    frame: { fwd_sd: [0.1423, 0.2598], speed_cv: [0.041, 0.0956], d_speed_drop: [-0.006, 0.0616], yaw_sd: [2.7501, 4.0074], d_yaw_sd: [-0.0239, 1.0588], vert_med: [0.7731, 0.976], activity: [0.0588, 0.4737], spread_med: [6.93, 9.91] }
+  },
+  // same-place references from the 8 quiet recordings: [segment, lat, lon, speed_drop, yaw_sd, activity, speed_cv]
+  place: {"1-handlebar": [[0, 37.424908, -122.163849, 0.4745, 4.6992, 0.3772, 0.1857], [1, 37.425375, -122.164554, 0.3046, 3.8713, 0.2242, 0.1337], [2, 37.426272, -122.164338, 0.0752, 4.0197, 0.2461, 0.0441], [3, 37.427146, -122.164075, 0.0543, 3.1469, 0.1966, 0.0296], [4, 37.427795, -122.164158, 0.0965, 5.5622, 0.4524, 0.0647], [5, 37.428017, -122.16514, 0.0474, 4.0835, 0.4091, 0.0253], [6, 37.428265, -122.166203, 0.0578, 4.7864, 0.2781, 0.0332], [7, 37.42847, -122.167188, 0.067, 4.685, 0.3095, 0.0419], [8, 37.428683, -122.168243, 0.0294, 3.7673, 0.2955, 0.0181], [9, 37.428907, -122.169356, 0.0395, 2.8411, 0.3939, 0.0298], [10, 37.429144, -122.170428, 0.0443, 2.8223, 0.1798, 0.026], [11, 37.429425, -122.171259, 0.3972, 4.7258, 0.3235, 0.1688]], "1-frame": [[0, 37.424908, -122.163849, 0.5401, 3.2084, 0.2021, 0.1949], [1, 37.425375, -122.164554, 0.3433, 2.4487, 0.2265, 0.1876], [2, 37.426272, -122.164338, 0.0741, 3.5636, 0.0238, 0.0382], [3, 37.427146, -122.164075, 0.0639, 1.9334, 0.0294, 0.0304], [4, 37.427795, -122.164158, 0.1016, 3.5541, 0.3, 0.0637], [5, 37.428017, -122.16514, 0.0673, 3.3822, 0.1769, 0.034], [6, 37.428265, -122.166203, 0.0592, 3.0257, 0.0476, 0.0307], [7, 37.42847, -122.167188, 0.062, 3.5491, 0.0714, 0.0477], [8, 37.428683, -122.168243, 0.058, 3.4697, 0.1789, 0.0313], [9, 37.428907, -122.169356, 0.0427, 2.6711, 0.0227, 0.0251], [10, 37.429144, -122.170428, 0.0368, 2.3251, 0.087, 0.0243], [11, 37.429425, -122.171259, 0.4375, 2.8342, 0.2574, 0.1604]], "2-handlebar": [[0, 37.42496, -122.163932, 0.4743, 3.637, 0.0222, 0.2579], [1, 37.425284, -122.165186, 0.079, 4.3859, 0.0, 0.0416], [2, 37.425565, -122.166254, 0.1182, 4.2922, 0.0, 0.053], [3, 37.425787, -122.16727, 0.1178, 5.7279, 0.0, 0.0576], [4, 37.425983, -122.168294, 0.0644, 6.0529, 0.0, 0.0443], [5, 37.42646, -122.168837, 0.081, 3.4316, 0.0, 0.0339], [6, 37.427155, -122.168894, 0.0731, 3.9459, 0.0, 0.0397], [7, 37.427421, -122.169945, 0.0452, 3.3103, 0.0, 0.0284], [8, 37.427645, -122.171036, 0.1218, 3.9033, 0.0, 0.0555], [9, 37.427934, -122.172004, 0.0677, 4.4422, 0.0, 0.0458], [10, 37.428617, -122.172003, 0.103, 4.0178, 0.0, 0.0681], [11, 37.429489, -122.172161, 0.1186, 4.8696, 0.0, 0.0524]], "2-frame": [[0, 37.42496, -122.163932, 0.4792, 2.947, 0.1952, 0.1596], [1, 37.425284, -122.165186, 0.1023, 2.8585, 0.0608, 0.0511], [2, 37.425565, -122.166254, 0.067, 2.4767, 0.0617, 0.0325], [3, 37.425787, -122.16727, 0.0822, 3.4021, 0.04, 0.0538], [4, 37.425983, -122.168294, 0.0964, 4.1737, 0.0208, 0.0522], [5, 37.42646, -122.168837, 0.1203, 2.9694, 0.0851, 0.0481], [6, 37.427155, -122.168894, 0.0609, 2.4196, 0.0851, 0.0343], [7, 37.427421, -122.169945, 0.0376, 2.1086, 0.2609, 0.0247], [8, 37.427645, -122.171036, 0.1179, 2.6812, 0.1884, 0.0505], [9, 37.427934, -122.172004, 0.0823, 3.0008, 0.1946, 0.0734], [10, 37.428617, -122.172003, 0.0645, 2.6392, 0.0952, 0.0392], [11, 37.429489, -122.172161, 0.084, 3.2439, 0.1, 0.0751], [12, 37.42963, -122.172592, 0.2338, 3.8171, 0.2941, 0.108]]}
 };
 const FEAT_INFO = {
-  jerk_med: ['Median forward jerk', 'm/s³', 'how abruptly speed changes (per-second peak of d(accel)/dt, median over moving seconds)'],
   fwd_sd: ['Forward-acceleration spread', 'm/s²', 'standard deviation of forward acceleration while moving'],
   speed_cv: ['Speed variation', '× mean', 'GPS speed standard deviation ÷ mean speed while moving (stop-and-go)'],
-  lat_p90: ['Sideways acceleration (90th pct)', 'm/s²', 'strong sideways pushes from turns and swerves'],
+  d_speed_drop: ['Slow-down vs. same place when quiet', 'Δ fraction', '(mean − lowest speed) ÷ mean speed, minus the same at this spot on the quiet rides'],
   yaw_sd: ['Steering wobble', '°/s', 'median per-second RMS of gyroscope turn rate: weaving and corrections'],
+  d_yaw_sd: ['Steering wobble vs. same place when quiet', 'Δ °/s', 'steering wobble minus the same at this spot on the quiet rides (cancels planned turns)'],
   vert_med: ['Vertical vibration', 'm/s² RMS', 'median up/down vibration while moving'],
-  loud_p90: ['Loud-moment level', 'dBFS', '90th percentile of per-second A-weighted level (raw, uncalibrated)'],
-  spread_med: ['Within-second fluctuation', 'dB', 'median L10 − L90 inside each second: irregular vs smooth sound'],
-  activity: ['Activity-noise share', '% of s', 'share of seconds whose sound is irregular and not wind (people, bikes, cars)']
+  activity: ['Activity-noise share', '% of s', 'share of seconds whose sound is irregular and not wind (people, bikes, cars)'],
+  d_activity: ['Activity noise vs. same place when quiet', 'Δ % of s', 'activity-noise share minus the same at this spot on the quiet rides'],
+  spread_med: ['Within-second fluctuation', 'dB', 'median L10 − L90 inside each second: irregular vs smooth sound']
 };
 const modelPos = R => (R.meta.position === 'frame') ? 'frame' : 'handlebar';
 // what produced each second's sound (rule, per phone position)
@@ -650,6 +654,23 @@ const SRC_INFO = {
   music: ['#be185d', 'Music', 'regular beat (rhythm > 0.35) and tonal (flatness < 0.3)'],
   quiet: ['#16a34a', 'Quiet', 'below −65 dBFS']
 };
+// which training route (if any) this ride follows, and the nearest quiet-ride reference segment for each segment
+function matchPlaces(segs, pos){
+  const M = SAFETY_MODEL, dist = (a, b, c, d) => haversine(a, b, c, d);
+  let best = null;
+  [1, 2].forEach(route => {
+    const ref = M.place[`${route}-${pos}`]; if (!ref) return;
+    const near = segs.filter(s => isNum(s.lat)).map(s => Math.min(...ref.map(p => dist(s.lat, s.lon, p[1], p[2]))));
+    if (!near.length) return;
+    const m = near.slice().sort((x,y)=>x-y)[Math.floor(near.length/2)];
+    if (!best || m < best.m) best = { route, m, ref };
+  });
+  if (!best || best.m > M.routeMaxM) return { route: null };
+  segs.forEach(s => { if (!isNum(s.lat)) return;
+    let bp = null, bd = Infinity; best.ref.forEach(p => { const dd = dist(s.lat, s.lon, p[1], p[2]); if (dd < bd){ bd = dd; bp = p; } });
+    if (bd <= M.placeMaxM) s.place = { seg: bp[0], m: bd, speed_drop: bp[3], yaw_sd: bp[4], activity: bp[5], speed_cv: bp[6] }; });
+  return { route: best.route, medianOffM: best.m };
+}
 function safetyModel(R){
   const M = SAFETY_MODEL, pos = modelPos(R), ref = M.ref[pos], rows = R.summary || [];
   rows.forEach(x => { x.noise_source = noiseSource(x, pos); });
@@ -666,33 +687,45 @@ function safetyModel(R){
     const spd = mv.map(x => x.speed_mps), ms = meanOf(spd);
     const src = xs.map(x => x.noise_source).filter(Boolean);
     const f = {
-      jerk_med: pctl(mv.map(x => x.fwd_jerk_max), 0.5), fwd_sd: sdv(mv.map(x => x.fwd_mean)), speed_cv: spd.length > 2 ? sdv(spd) / ms : NaN,
-      lat_p90: pctl(mv.map(x => x.lat_absmax), 0.9), yaw_sd: pctl(mv.map(x => x.yaw_std), 0.5), vert_med: pctl(mv.map(x => x.vert_rms), 0.5),
-      loud_p90: pctl(xs.map(x => x.laeq_dbfs), 0.9), spread_med: pctl(xs.map(x => x.l10_dbfs - x.l90_dbfs), 0.5),
+      fwd_sd: sdv(mv.map(x => x.fwd_mean)), speed_cv: spd.length > 2 ? sdv(spd) / ms : NaN,
+      speed_drop: spd.length > 2 ? (ms - Math.min(...spd)) / ms : NaN,
+      yaw_sd: pctl(mv.map(x => x.yaw_std), 0.5), vert_med: pctl(mv.map(x => x.vert_rms), 0.5),
+      spread_med: pctl(xs.map(x => x.l10_dbfs - x.l90_dbfs), 0.5),
       activity: src.length ? src.filter(v => v === 'activity').length / src.length : NaN
     };
+    segs.push({ seg: g, label: byDist ? `${g*M.segM}–${(g+1)*M.segM} m` : `${g*M.segS}–${(g+1)*M.segS} s`, t0: xs[0].t_epoch_ms, n: xs.length,
+      lat: xs[Math.floor(xs.length/2)].lat, lon: xs[Math.floor(xs.length/2)].lon, feats: f, idx });
+  });
+  const match = matchPlaces(segs, pos);
+  segs.forEach(s => {
+    const f = s.feats, p = s.place;
+    f.d_speed_drop = p && isNum(f.speed_drop) && isNum(p.speed_drop) ? f.speed_drop - p.speed_drop : NaN;
+    f.d_yaw_sd = p && isNum(f.yaw_sd) && isNum(p.yaw_sd) ? f.yaw_sd - p.yaw_sd : NaN;
+    f.d_activity = p && isNum(f.activity) && isNum(p.activity) ? f.activity - p.activity : NaN;
     const scaled = {}, cat = {};
     Object.entries(M.cats).forEach(([c, def]) => {
       const v = def.feats.filter(k => ref[k] && isNum(f[k])).map(k => { const [lo, hi] = ref[k]; return scaled[k] = clamp01((f[k] - lo) / (hi - lo)); });
       cat[c] = v.length ? v.reduce((a,b)=>a+b,0) / v.length : NaN;
     });
     const cv = Object.values(cat).filter(isNum);
-    const score = cv.length ? cv.reduce((a,b)=>a+b,0) / cv.length : NaN;
-    segs.push({ seg: g, label: byDist ? `${g*M.segM}–${(g+1)*M.segM} m` : `${g*M.segS}–${(g+1)*M.segS} s`, t0: xs[0].t_epoch_ms, n: xs.length,
-      lat: xs[Math.floor(xs.length/2)].lat, lon: xs[Math.floor(xs.length/2)].lon, feats: f, scaled, cat, score });
-    idx.forEach(i => { rows[i].safety_score = score; rows[i].safety_X = cat.X; rows[i].safety_Y = cat.Y; rows[i].safety_Z = cat.Z; rows[i].safety_S = cat.S; });
+    s.scaled = scaled; s.cat = cat; s.score = cv.length ? cv.reduce((a,b)=>a+b,0) / cv.length : NaN;
+    s.idx.forEach(i => { rows[i].safety_score = s.score; rows[i].safety_X = cat.X; rows[i].safety_Y = cat.Y; rows[i].safety_Z = cat.Z; rows[i].safety_S = cat.S; });
+    delete s.idx;
   });
+  if (!match.route) R.warn.push('This ride does not follow either training route, so the same-place comparison was skipped and only the absolute measures were scored.');
   const tripCat = {}; Object.keys(M.cats).forEach(c => tripCat[c] = meanOf(segs.map(s => s.cat[c])));
   const score = meanOf(segs.map(s => s.score));
   const srcCount = {}; rows.forEach(x => { if (x.noise_source) srcCount[x.noise_source] = (srcCount[x.noise_source]||0) + 1; });
-  R.safety = { pos, byDist, segs, cat: tripCat, score, verdict: safetyVerdict(score), srcCount,
+  R.safety = { pos, byDist, segs, cat: tripCat, score, verdict: rideVerdict(score), srcCount, route: match.route, placed: segs.filter(s => s.place).length,
     excluded: Object.keys(FEAT_INFO).filter(k => !ref[k]) };
 }
 function safetyVerdict(v){ const [a, b] = SAFETY_MODEL.bands;
   return !isNum(v) ? 'no data' : v < a ? 'quiet / safer' : v < b ? 'mixed' : 'busy / less safe'; }
-function safetyColor(v){ // green → amber → red on the 0–1 scale, with the band edges at 0.4 and 0.6
+function rideVerdict(v){ const [a, b] = SAFETY_MODEL.rideBands;
+  return !isNum(v) ? 'no data' : v < a ? 'quiet / safer' : v < b ? "can't tell" : 'busy / less safe'; }
+function safetyColor(v){ // green → amber → red, band edges at 0.40 (mixed starts) and 0.50 (busy starts)
   if (!isNum(v)) return '#9ca3af';
-  const stops = [[0, [22,163,74]], [0.4, [132,204,22]], [0.5, [234,179,8]], [0.6, [249,115,22]], [1, [220,38,38]]];
+  const stops = [[0, [22,163,74]], [0.40, [132,204,22]], [0.45, [234,179,8]], [0.50, [249,115,22]], [1, [220,38,38]]];
   v = clamp01(v);
   for (let i=1;i<stops.length;i++) if (v <= stops[i][0]){ const [a, ca] = stops[i-1], [b, cb] = stops[i], f = (v-a)/(b-a);
     return `rgb(${ca.map((c,j) => Math.round(c + f*(cb[j]-c))).join(',')})`; }
@@ -990,16 +1023,18 @@ const shortName = R => `${R.meta.position || ''}${R.meta.phone_id ? '-' + R.meta
 const pct = v => isNum(v) ? (v*100).toFixed(0) : '–';
 function renderSafety(results){
   const M = SAFETY_MODEL, [a, b] = M.bands;
-  $('safetyIntro').innerHTML = `Each 100 m of a ride is compared with what the training rides looked like: <b>0 = like the quiet rides</b>, <b>1 = like the busy rides</b>. Below ${a} is quiet / safer, ${a}–${b} mixed, ${b} and above busy / less safe. Model ${esc(M.version)}. Use the same phones in the same positions, or the baselines don't apply.`;
+  const [ra, rb] = M.rideBands;
+  $('safetyIntro').innerHTML = `Each 100 m of a ride is scored from <b>0 = like stretches that had no one around on video</b> to <b>1 = like stretches with 5+ people, bikes or cars</b>. Segments: below ${a} quiet / safer, ${a}–${b} mixed, ${b} and above busy / less safe. Whole ride: below ${ra} quiet, ${ra}–${rb} can't tell, ${rb} and above busy (a ride averages calm and busy stretches, so its cut-off is lower). Model ${esc(M.version)}. Use the same phones in the same positions, or the baselines don't apply.`;
+  const rideChip = v => chip(isNum(v) ? v + 0.12 : v).replace(/>[^<]*<\/span>$/, `>${isNum(v) ? v.toFixed(2) : '–'}</span>`);   // ride scale shifted so its cut-off (≈0.33) gets the segment cut-off colour (≈0.45)
   const chip = v => `<span style="display:inline-block;min-width:44px;text-align:center;padding:2px 6px;border-radius:6px;font-weight:700;color:#fff;background:${safetyColor(v)}">${isNum(v) ? v.toFixed(2) : '–'}</span>`;
   const rowsHtml = results.filter(R => R.safety).map(R => { const S = R.safety, n = S.segs.length;
     const cnt = [0,0,0]; S.segs.forEach(s => { if (isNum(s.score)) cnt[s.score < a ? 0 : s.score < b ? 1 : 2]++; });
-    return `<tr><td><b>${esc(shortName(R))}</b><br><span class="muted">${esc(R.sid)}</span></td><td>${chip(S.score)}<br><b>${S.verdict}</b></td>
+    return `<tr><td><b>${esc(shortName(R))}</b><br><span class="muted">${esc(R.sid)}</span></td><td>${rideChip(S.score)}<br><b>${S.verdict}</b>${S.route ? `<br><span class="muted">route ${S.route}, ${S.placed}/${n} segments matched</span>` : '<br><span class="muted">no route match</span>'}</td>
       ${['X','Y','Z','S'].map(c => `<td>${chip(S.cat[c])}</td>`).join('')}
       <td>${n} segments: <span style="color:${safetyColor(0.2)}">●</span> ${cnt[0]} <span style="color:${safetyColor(0.5)}">●</span> ${cnt[1]} <span style="color:${safetyColor(0.8)}">●</span> ${cnt[2]}</td></tr>`; });
   // ride-level: average the two phones of the same ride
   const pairRows = (ST.pairs || []).map(p => { const A = ST.results.get(p.a.sid)?.safety, B = ST.results.get(p.b.sid)?.safety; if (!A || !B) return '';
-    const v = (A.score + B.score)/2; return `<tr style="background:rgba(127,127,127,.08)"><td><b>Ride: both phones</b><br><span class="muted">${esc(p.a.sid)} + partner</span></td><td>${chip(v)}<br><b>${safetyVerdict(v)}</b></td>
+    const v = (A.score + B.score)/2; return `<tr style="background:rgba(127,127,127,.08)"><td><b>Ride: both phones</b><br><span class="muted">${esc(p.a.sid)} + partner</span></td><td>${rideChip(v)}<br><b>${rideVerdict(v)}</b></td>
       ${['X','Y','Z','S'].map(c => `<td>${chip(meanOf([A.cat[c], B.cat[c]]))}</td>`).join('')}<td class="muted">mean of the two phones</td></tr>`; });
   $('safetyTable').innerHTML = `<tr><th>Recording</th><th>Ride score</th>${['X','Y','Z','S'].map(c => `<th>${M.cats[c].name}<br><span class="muted" style="font-weight:400">${M.cats[c].sensor}</span></th>`).join('')}<th>Segments (quiet / mixed / busy)</th></tr>` + rowsHtml.join('') + pairRows.join('');
   const refRow = (k) => { const h = M.ref.handlebar[k], f = M.ref.frame[k], u = FEAT_INFO[k];
@@ -1007,9 +1042,10 @@ function renderSafety(results){
     return `<tr><td><b>${u[0]}</b> (${u[1]})<br>${u[2]}</td><td>${fmt(h)}</td><td>${fmt(f)}</td></tr>`; };
   $('safetyHow').innerHTML = `<ol>
     <li>The ride is cut into ${M.segM} m pieces (or ${M.segS} s pieces if there is no GPS). "Moving" seconds are those above ${M.moving} m/s.</li>
-    <li>Each measure below is turned into a number from 0 to 1: <b>0 at the median of the quiet training rides, 1 at the median of the busy training rides</b>, clamped. For example, a frame-phone segment with median forward jerk 3.92 m/s³ scores 0.5 on that measure.</li>
+    <li>The page works out which training route the ride follows from GPS and pairs each segment with the nearest spot on the quiet rides (within ${M.placeMaxM} m). Measures marked "vs. same place" subtract what that spot looked like when quiet, so planned turns, roundabouts and stop signs don't count as busyness.</li>
+    <li>Each measure is turned into a number from 0 to 1: <b>0 at the median of video-quiet segments (≤ 1 road user), 1 at the median of video-busy segments (≥ 5 road users)</b>, clamped.</li>
     <li>Each category is the average of its measures. The segment score is the average of the four categories, and the ride score is the average of its segments.</li>
-    <li>A measure is used only if it was higher on the busy training rides, as expected. Handlebar loudness and fluctuation are left out, because on quiet Route 2 the handlebar mic recorded loud wind and rain rumble.</li></ol>
+    <li>Measures that did not track the video counts were dropped: sideways acceleration, forward jerk, loudness, and the frame phone's activity-noise share (it rose on empty, fast stretches).</li></ol>
     <table><tr><th>Measure</th><th>Handlebar: quiet → busy</th><th>Frame: quiet → busy</th></tr>
     ${Object.values(M.cats).map(c => `<tr><td colspan="3" style="font-weight:700;padding-top:10px">${c.name} · ${c.sensor}</td></tr>` + c.feats.map(refRow).join('')).join('')}</table>`;
 }
@@ -1085,8 +1121,8 @@ function renderMap(results){
     if (rows.length) ST.map.fitBounds(L.latLngBounds(rows.map(x => [x.lat, x.lon])), { padding: [20, 20] }); }, 80);
   const [ba, bb] = SAFETY_MODEL.bands;
   $('mapLegend').innerHTML = (isSafety
-    ? `<span><i class="sw" style="background:${safetyColor(0.15)}"></i>0–${ba} like the quiet training rides (safer)</span><span><i class="sw" style="background:${safetyColor(0.5)}"></i>${ba}–${bb} mixed</span>
-       <span><i class="sw" style="background:${safetyColor(0.85)}"></i>${bb}–1 like the busy training rides (less safe)</span><span class="muted">score per 100 m = mean of ${metric === 'safety_score' ? 'the 4 categories (accel X, accel Y, accel Z, microphone)' : 'this category\'s measures'}, each scaled 0 at the quiet baseline → 1 at the busy baseline</span>`
+    ? `<span><i class="sw" style="background:${safetyColor(0.15)}"></i>0–${ba} quiet / safer</span><span><i class="sw" style="background:${safetyColor(0.45)}"></i>${ba}–${bb} mixed</span>
+       <span><i class="sw" style="background:${safetyColor(0.8)}"></i>${bb}–1 busy / less safe</span><span class="muted">score per 100 m = mean of ${metric === 'safety_score' ? 'the 4 categories (accel X, accel Y, accel Z, microphone)' : 'this category\'s measures'}, each scaled 0 at video-quiet stretches (≤ 1 road user) → 1 at video-busy stretches (≥ 5), compared with the same spot on quiet rides where possible</span>`
     : `<span><i class="sw" style="background:${colorRamp(0)}"></i>${r(lo,0)} ${unit}</span><span><i class="sw" style="background:${colorRamp(.5)}"></i></span>
     <span><i class="sw" style="background:${colorRamp(1)}"></i>${r(hi,0)} ${unit}</span>`) +
     Object.entries({ stop:'stop', hard_brake:'hard brake', hard_start:'hard start', turn_left:'turn' }).map(([k,n]) => `<span><i class="sw" style="background:${EC[k]};border-radius:50%"></i>${n}</span>`).join('') + '<span>📍 your markers</span>';
